@@ -4,14 +4,15 @@ import csv
 import datetime
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 
-API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-MODEL = os.getenv("MODEL_NAME", "gpt-4o-mini")
-TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
+BASE_URL = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
+MODEL = (os.getenv("MODEL_NAME") or "gpt-4o-mini").strip()
+TG_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TG_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
 
 QUEUE_FILE = "topics_queue.csv"
 CORE_FILE = "SYSTEM_CORE.md"
@@ -23,11 +24,13 @@ STOP_WORDS = [
     "носик", "глазки", "лапоньки", "вкусняшка"
 ]
 
+
 def load_system_core():
     if os.path.exists(CORE_FILE):
         with open(CORE_FILE, "r", encoding="utf-8") as f:
             return f.read()[:12000]
     return "Ты автор канала в Дзене о собаках. Пиши от женского лица, живо и практично."
+
 
 def get_next_topic():
     with open(QUEUE_FILE, "r", encoding="utf-8", newline="") as f:
@@ -37,25 +40,56 @@ def get_next_topic():
             return row, rows
     return None, rows
 
+
+def count_remaining_todo(rows):
+    return sum(1 for r in rows if r.get("status", "").strip().lower() == "todo")
+
+
 def save_queue(rows):
     with open(QUEUE_FILE, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["id", "category", "topic", "status"])
         writer.writeheader()
         writer.writerows(rows)
 
+
+def request_with_retry(req, timeout=120, attempts=3):
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8")
+        except Exception as err:
+            last_err = err
+            if attempt < attempts:
+                time.sleep(3 * attempt)
+    raise last_err
+
+
 def call_llm(system_prompt, topic, category):
     if not API_KEY:
         raise RuntimeError("Не задан секрет OPENAI_API_KEY в GitHub Secrets.")
     user_prompt = (
         f"Рубрика: {category}\n"
-        f"Тема и базовый заголовок: {topic}\n\n"
+        f"Тема и базовый ориентир: {topic}\n\n"
         "Жёсткие требования:\n"
-        "- Пиши от женского лица (спокойный, живой, бытовой тон для аудитории 45+).\n"
-        "- Объём: 5 500 - 7 500 знаков.\n"
-        "- НИКАКОЙ ветеринарии, диагнозов и медицинских назначений.\n"
-        "- НИКАКИХ длинных тире (—), канцелярита и сюсюканья.\n"
-        "- В первой строке напиши финальный заголовок, далее пустая строка и текст статьи с короткими абзацами и подзаголовками.\n"
-        "- В конце добавь 1 короткий житейский вопрос читателям для комментариев."
+        "- Пиши от женского лица (спокойный, живой, бытовой тон для аудитории 45+ и пожилых владельцев питомцев).\n"
+        "- Объём основного текста статьи: 5 500 - 7 500 знаков.\n"
+        "- НИКАКОЙ ветеринарии, диагнозов, дозировок и медицинских назначений.\n"
+        "- НИКАКОГО кликбейта, длинных тире (—), канцелярита и сюсюканья.\n"
+        "- НЕ выдавай вымышленные личные истории, точные суммы или статистику за реальные факты; пиши через здравый смысл, бытовые наблюдения и практические советы.\n\n"
+        "Структура ответа (соблюдай точно):\n"
+        "ЗАГОЛОВОК 1 (длинный, 100-130 знаков, развёрнутый и живой):\n"
+        "<текст длинного заголовка>\n\n"
+        "ЗАГОЛОВОК 2 (короткий, 70-90 знаков, ёмкий и понятный):\n"
+        "<текст короткого заголовка>\n\n"
+        "СТАТЬЯ:\n"
+        "<полный текст статьи с короткими абзацами, подзаголовками и 1 коротким житейским вопросом читателям в конце>\n\n"
+        "ПРОМПТЫ ДЛЯ ОБЛОЖЕК (3 варианта, реалистичное фото для Дзена, естественный свет, без текста на картинке):\n"
+        "1. <промпт 1>\n"
+        "2. <промпт 2>\n"
+        "3. <промпт 3>\n\n"
+        "ТЕГИ (3-5 штук через запятую):\n"
+        "<теги>"
     )
     payload = json.dumps({
         "model": MODEL,
@@ -74,9 +108,10 @@ def call_llm(system_prompt, topic, category):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    raw = request_with_retry(req, timeout=120, attempts=3)
+    data = json.loads(raw)
     return data["choices"][0]["message"]["content"].strip()
+
 
 def check_qc(text):
     clean = text.replace("—", "-")
@@ -88,6 +123,7 @@ def check_qc(text):
         "stop_words": len(found),
     }
 
+
 def send_telegram(text):
     if not TG_TOKEN or not TG_CHAT_ID:
         print("Telegram не настроен — пропуск отправки.")
@@ -97,14 +133,16 @@ def send_telegram(text):
         chunk = text[i:i + 3800]
         data = urllib.parse.urlencode({"chat_id": TG_CHAT_ID, "text": chunk}).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as r:
-            r.read()
+        request_with_retry(req, timeout=30, attempts=3)
+
 
 def main():
     row, rows = get_next_topic()
     if not row:
         print("Очередь topics_queue.csv пуста — все темы со статусом done.")
+        send_telegram("Очередь topics_queue.csv пуста: все темы уже выполнены. Добавь новые темы.")
         return
+
     core = load_system_core()
     raw_article = call_llm(core, row["topic"], row["category"])
     article, qc = check_qc(raw_article)
@@ -117,14 +155,20 @@ def main():
 
     row["status"] = "done"
     save_queue(rows)
+    remaining = count_remaining_todo(rows)
+
+    low_queue_note = ""
+    if remaining < 4:
+        low_queue_note = f"\nВнимание: в очереди осталось мало тем ({remaining} шт.) - пора пополнить topics_queue.csv.\n"
 
     header = (
         f"Готова новая статья #{row['id']} ({row['category']})\n"
-        f"QC: {qc['chars']} зн. | Тире: {qc['em_dashes']} | Стоп-слова: {qc['stop_words']}\n"
-        f"Файл: {out_path}\n\n"
+        f"QC: {qc['chars']} зн. | Тире: {qc['em_dashes']} | Стоп-слова: {qc['stop_words']} | Осталось тем: {remaining}\n"
+        f"Файл: {out_path}{low_queue_note}\n\n"
     )
     send_telegram(header + article)
     print(f"Готово: {out_path}")
+
 
 if __name__ == "__main__":
     main()
