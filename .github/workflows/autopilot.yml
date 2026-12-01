@@ -1,0 +1,38 @@
+name: Dzen Autopilot
+
+on:
+  schedule:
+    - cron: "0 6,13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate-article:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate next article
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          MODEL_NAME: ${{ secrets.MODEL_NAME }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python auto_generate.py
+
+      - name: Commit draft and updated queue
+        run: |
+          git config user.name "dzen-autopilot"
+          git config user.email "autopilot@users.noreply.github.com"
+          git add topics_queue.csv drafts/
+          git diff --staged --quiet || git commit -m "autopilot: generated new article draft"
+          git push
